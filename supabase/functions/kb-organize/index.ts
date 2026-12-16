@@ -1,4 +1,4 @@
-// 자료 한 조각을 AI 가 지식 항목(초안)으로 정리한다.
+// 자료 한 조각을 AI 가 지식 항목(초안)으로 정리한다. Claude 가 안 되면 OpenAI 가 대신한다.
 // 호출한 사람의 토큰으로 DB 를 다루므로 RLS 가 그대로 적용된다(서비스 키를 쓰지 않음).
 import Anthropic from 'npm:@anthropic-ai/sdk';
 import { createClient } from 'npm:@supabase/supabase-js@2';
@@ -47,6 +47,61 @@ const SCHEMA = {
   },
 };
 
+// 실패 사유를 문자열 코드로 던진다(화면의 errorText 가 읽는다)
+async function claude(user: string): Promise<string> {
+  if (!Deno.env.get('ANTHROPIC_API_KEY')) throw new Error('no_api_key');
+  try {
+    const stream = new Anthropic().beta.messages.stream({
+      model: 'claude-opus-5-5',
+      max_tokens: 32000,
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default', // 안전 분류기가 거절하면 대체 모델이 이어서 처리
+      output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCHEMA } },
+      system: SYSTEM,
+      messages: [{ role: 'user', content: user }],
+    });
+    const msg = await stream.finalMessage();
+    if (msg.stop_reason === 'refusal') throw new Error('refusal');
+    if (msg.stop_reason === 'max_tokens') throw new Error('too_long');
+    return msg.content.flatMap(b => (b.type === 'text' ? [b.text] : [])).join('');
+  } catch (e) {
+    if (e instanceof Anthropic.AuthenticationError) throw new Error('bad_api_key');
+    if (e instanceof Anthropic.RateLimitError) throw new Error('rate_limit');
+    throw e;
+  }
+}
+
+async function openai(user: string): Promise<string> {
+  const res = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${Deno.env.get('OPENAI_API_KEY')}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: Deno.env.get('OPENAI_MODEL') || 'gpt-6.3-astra',
+      max_completion_tokens: 32000,
+      response_format: { type: 'json_schema', json_schema: { name: 'kb_items', strict: true, schema: SCHEMA } },
+      messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: user }],
+    }),
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`openai ${res.status}: ${body?.error?.message ?? ''}`);
+  const choice = body.choices[0];
+  if (choice.message.refusal) throw new Error('refusal');
+  if (choice.finish_reason === 'length') throw new Error('too_long');
+  return choice.message.content;
+}
+
+// 거절·길이 초과는 자료 쪽 문제라 다른 회사로 넘기지 않는다. 키·잔액·혼잡·장애일 때만 넘긴다.
+async function generate(user: string): Promise<string> {
+  try {
+    return await claude(user);
+  } catch (e) {
+    const why = e instanceof Error ? e.message : 'unknown';
+    if (why === 'refusal' || why === 'too_long' || !Deno.env.get('OPENAI_API_KEY')) throw e;
+    console.warn(`Claude 실패, OpenAI 로 대신함: ${why}`);
+    return await openai(user);
+  }
+}
+
 Deno.serve(async req => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   const sb = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_ANON_KEY')!, {
@@ -55,7 +110,7 @@ Deno.serve(async req => {
   // AI 비용이 드는 호출이므로 원장인지 먼저 확인
   const owner = await sb.rpc('kb_is_owner');
   if (owner.error || owner.data !== true) return reply({ error: 'not_owner' }, 403);
-  if (!Deno.env.get('ANTHROPIC_API_KEY')) return reply({ error: 'no_api_key' }, 500);
+  if (!Deno.env.get('ANTHROPIC_API_KEY') && !Deno.env.get('OPENAI_API_KEY')) return reply({ error: 'no_api_key' }, 500);
 
   const { chunk_id } = await req.json().catch(() => ({}));
   const chunk = await sb.from('kb_chunks').select('id, document_id, content, status, documents:kb_documents(title)').eq('id', chunk_id).maybeSingle();
@@ -73,19 +128,7 @@ Deno.serve(async req => {
     const fixed = new Set(FACETS.flatMap(f => f.values ?? []));
     const seen = await sb.from('kb_items').select('topics').order('created_at', { ascending: false }).limit(300);
     const used = [...new Set((seen.data ?? []).flatMap(r => r.topics as string[]))].filter(t => !fixed.has(t)).slice(0, 300);
-    const stream = new Anthropic().beta.messages.stream({
-      model: 'claude-opus-5-5',
-      max_tokens: 32000,
-      betas: ['server-side-fallback-2026-07-01'],
-      fallbacks: 'default', // 안전 분류기가 거절하면 대체 모델이 이어서 처리
-      output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCHEMA } },
-      system: SYSTEM,
-      messages: [{ role: 'user', content: `${used.length ? `이미 쓰는 태그(같은 뜻이면 이 표기를 그대로 씁니다): ${used.join(', ')}\n\n` : ''}자료 제목: ${title}\n\n<자료>\n${chunk.data.content}\n</자료>` }],
-    });
-    const msg = await stream.finalMessage();
-    if (msg.stop_reason === 'refusal') return await fail('refusal');
-    if (msg.stop_reason === 'max_tokens') return await fail('too_long');
-    const text = msg.content.flatMap(b => (b.type === 'text' ? [b.text] : [])).join('');
+    const text = await generate(`${used.length ? `이미 쓰는 태그(같은 뜻이면 이 표기를 그대로 씁니다): ${used.join(', ')}\n\n` : ''}자료 제목: ${title}\n\n<자료>\n${chunk.data.content}\n</자료>`);
     const items = (JSON.parse(text).items as Record<string, unknown>[]).map(i => ({
       ...i, document_id: chunk.data!.document_id, chunk_id,
     }));
@@ -100,8 +143,7 @@ Deno.serve(async req => {
     await sb.from('kb_chunks').update({ status: 'done', error: null }).eq('id', chunk_id);
     return reply({ added: items.length });
   } catch (e) {
-    if (e instanceof Anthropic.AuthenticationError) return await fail('bad_api_key');
-    if (e instanceof Anthropic.RateLimitError) return await fail('rate_limit', 429);
-    return await fail(e instanceof Error ? e.message : 'unknown');
+    const why = e instanceof Error ? e.message : 'unknown';
+    return await fail(why, why === 'rate_limit' ? 429 : 502);
   }
 });
