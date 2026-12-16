@@ -7,9 +7,10 @@ create table kb_owners (email text primary key check (email = lower(email)));
 alter table kb_owners enable row level security;
 revoke all on kb_owners from anon, authenticated;
 
--- 구글 로그인이면서 kb_owners 에 있는 이메일만
+-- 구글이 연결된 계정이면서 kb_owners 에 있는 이메일만
+-- (provider 는 처음 가입한 방식이라 카카오·이메일로 먼저 가입한 계정이 막힌다. providers 로 확인)
 create function kb_is_owner() returns boolean language sql stable security definer set search_path = public as $$
-  select coalesce(auth.jwt() -> 'app_metadata' ->> 'provider', '') = 'google'
+  select coalesce(auth.jwt() -> 'app_metadata' -> 'providers', '[]'::jsonb) ? 'google'
      and exists(select 1 from kb_owners where email = lower(auth.jwt() ->> 'email'))
 $$;
 revoke execute on function kb_is_owner() from public, anon;

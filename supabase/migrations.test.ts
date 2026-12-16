@@ -5,10 +5,10 @@ import { beforeAll, describe, expect, it } from 'vitest';
 
 let db: PGlite;
 
-async function as(email: string | null, provider = 'google') {
+async function as(email: string | null, provider = 'google', providers = [provider]) {
   await db.exec('reset role');
   await db.query(`select set_config('request.jwt.claims', $1, false)`,
-    [email ? JSON.stringify({ email, app_metadata: { provider } }) : '']);
+    [email ? JSON.stringify({ email, app_metadata: { provider, providers } }) : '']);
   await db.exec(`set role ${email ? 'authenticated' : 'anon'}`);
 }
 const add = () => db.query(`insert into kb_documents(title) values ('t')`);
@@ -42,9 +42,25 @@ describe('원장 전용 접근', () => {
     await expect(db.query('select * from kb_owners')).rejects.toThrow(/permission denied/);
   });
 
-  it('같은 이메일이라도 구글 로그인이 아니면 거부한다', async () => {
+  it('카카오로 먼저 가입하고 구글을 연결한 원장 계정은 허용한다', async () => {
+    await as('owner@example.com', 'kakao', ['kakao', 'google']);
+    expect(await count()).toBe(1);
+  });
+
+  it('같은 이메일이라도 구글이 연결되지 않았으면 거부한다', async () => {
     await as('owner@example.com', 'email');
     expect(await count()).toBe(0);
+  });
+
+  it('갈래별 태그에서 전체 태그와 검색 글자를 만든다', async () => {
+    await as('owner@example.com');
+    const doc = (await db.query<{ id: string }>(`insert into kb_documents(title) values ('d') returning id`)).rows[0].id;
+    const chunk = (await db.query<{ id: string }>(`insert into kb_chunks(document_id, idx, content) values ($1, 0, 'x') returning id`, [doc])).rows[0].id;
+    const r = await db.query(
+      `insert into kb_items(document_id, chunk_id, kind, title, body, tags) values ($1, $2, 'concept', 't', 'b', $3) returning topics, tag_text`,
+      [doc, chunk, JSON.stringify({ target: ['여성', '20대'], keyword: ['밀당', '여성', ' '] })]);
+    expect((r.rows[0] as { topics: string[] }).topics.length).toBe(3);
+    expect((r.rows[0] as { tag_text: string }).tag_text.includes('밀당')).toBe(true);
   });
 
   it('로그인하지 않으면 접근할 수 없다', async () => {
