@@ -1,0 +1,7 @@
+node_modules
+dist
+.env
+.env.local
+.wrangler
+tsconfig.tsbuildinfo
+supabase/homepage-lockdown.sql
